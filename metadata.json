@@ -1,0 +1,6 @@
+{
+  "name": "Lumina Dub",
+  "description": "Ứng dụng dịch thuật, tạo phụ đề và lồng tiếng video AI thời gian thực cho macOS với giọng đọc tự nhiên, chỉnh sửa phụ đề thủ công và xuất đa định dạng.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
