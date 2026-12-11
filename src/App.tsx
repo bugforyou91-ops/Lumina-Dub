@@ -8,6 +8,7 @@ import {
   Keyboard,
   Menu,
   Moon,
+  Puzzle,
   Radio,
   Sun,
   X,
@@ -26,6 +27,7 @@ import { useLiveTranslate } from "./hooks/useLiveTranslate";
 import { StudioView } from "./components/StudioView";
 import { LiveTranslateView } from "./components/LiveTranslateView";
 import { HistoryView } from "./components/HistoryView";
+import { ExtensionView } from "./components/ExtensionView";
 import { ExportModal } from "./components/ExportModal";
 import { ShortcutsModal } from "./components/ShortcutsModal";
 import { CommandPalette, type CommandItem } from "./components/CommandPalette";
@@ -38,7 +40,12 @@ export default function App() {
   });
   const [activeView, setActiveView] = useState<AppView>(() => {
     const viewParam = new URLSearchParams(window.location.search).get("view");
-    if (viewParam === "live" || viewParam === "history" || viewParam === "studio") {
+    if (
+      viewParam === "live" ||
+      viewParam === "history" ||
+      viewParam === "studio" ||
+      viewParam === "extension"
+    ) {
       return viewParam;
     }
     return "studio";
@@ -72,6 +79,7 @@ export default function App() {
   const [liveTargetLanguage, setLiveTargetLanguage] = useState("vi");
   const [liveVoiceName, setLiveVoiceName] = useState("mirror");
   const [liveEchoTarget, setLiveEchoTarget] = useState(false);
+  const [liveAdaptiveCatchUp, setLiveAdaptiveCatchUp] = useState(true);
   const [liveGlossary, setLiveGlossary] = useState("macOS, Lumina, SRT");
   const [liveOutputVolume, setLiveOutputVolume] = useState(1);
 
@@ -310,10 +318,12 @@ export default function App() {
         glossary: liveGlossary,
         audioSource: liveAudioSource,
         outputVolume: liveOutputVolume,
+        adaptiveCatchUp: liveAdaptiveCatchUp,
       });
     }
   }, [
     live,
+    liveAdaptiveCatchUp,
     liveAudioSource,
     liveEchoTarget,
     liveGlossary,
@@ -490,6 +500,11 @@ export default function App() {
         setActiveView("history");
         return;
       }
+      if (mod && e.key === "4") {
+        e.preventDefault();
+        setActiveView("extension");
+        return;
+      }
 
       if (mod && e.key.toLowerCase() === "l") {
         e.preventDefault();
@@ -615,6 +630,13 @@ export default function App() {
         action: () => setActiveView("history"),
       },
       {
+        id: "cmd-extension",
+        label: "Tải & Cài đặt Extension Chrome (Lumina Dub Sync)",
+        category: "Điều hướng",
+        shortcut: "⌘4",
+        action: () => setActiveView("extension"),
+      },
+      {
         id: "cmd-toggle-live",
         label: live.status === "live" ? "Dừng phiên dịch trực tiếp" : "Bắt đầu dịch trực tiếp ngay",
         category: "Trực tiếp",
@@ -688,6 +710,7 @@ export default function App() {
     { id: "studio", label: "Studio Video", shortcut: "⌘1", icon: Film },
     { id: "live", label: "Dịch trực tiếp", shortcut: "⌘2", icon: Radio },
     { id: "history", label: "Lịch sử dịch", shortcut: "⌘3", icon: History },
+    { id: "extension", label: "Extension", shortcut: "⌘4", icon: Puzzle },
   ];
 
   const sidebarContent = (
@@ -870,6 +893,8 @@ export default function App() {
               <div className="truncate text-sm font-semibold text-neutral-900 dark:text-neutral-100">
                 {activeView === "live"
                   ? "Dịch & Lồng tiếng Thời gian thực"
+                  : activeView === "extension"
+                  ? "Extension Trình duyệt (Lumina Dub Sync)"
                   : "Lịch sử dịch"}
               </div>
             )}
@@ -920,6 +945,7 @@ export default function App() {
               canUndo={undoStack.length > 0}
               canRedo={redoStack.length > 0}
               isPlaying={isPlaying}
+              onSetIsPlaying={setIsPlaying}
               onTogglePlay={handleTogglePlay}
               currentTimeMs={currentTimeMs}
               onSeekMs={handleSeekMs}
@@ -936,6 +962,8 @@ export default function App() {
               inputLevel={live.inputLevel}
               outputLevel={live.outputLevel}
               elapsedMs={live.elapsedMs}
+              queueLagSec={live.queueLagSec}
+              reconnecting={live.reconnecting}
               audioSource={liveAudioSource}
               onAudioSourceChange={(src) => {
                 setLiveAudioSource(src);
@@ -947,6 +975,11 @@ export default function App() {
               onVoiceNameChange={setLiveVoiceName}
               echoTargetLanguage={liveEchoTarget}
               onEchoTargetLanguageChange={setLiveEchoTarget}
+              adaptiveCatchUp={liveAdaptiveCatchUp}
+              onAdaptiveCatchUpChange={(enabled) => {
+                setLiveAdaptiveCatchUp(enabled);
+                live.setAdaptiveCatchUp(enabled);
+              }}
               glossary={liveGlossary}
               onGlossaryChange={setLiveGlossary}
               outputVolume={liveOutputVolume}
@@ -957,6 +990,10 @@ export default function App() {
               voices={voices}
               hasStudioVideo={Boolean(videoUrl)}
               onToggleLive={handleToggleLive}
+              onCatchUpNow={() => {
+                live.catchUpNow();
+                notify("Đã xả hàng đợi cũ để bắt kịp lời thoại hiện tại.");
+              }}
               onClearTurns={live.clearTurns}
               onSaveSessionToStudio={handleSaveLiveToStudio}
               onTestSpeaker={() => {
@@ -977,6 +1014,10 @@ export default function App() {
               onCreateNewProject={handleCreateNewProject}
               onNotify={notify}
             />
+          )}
+
+          {activeView === "extension" && (
+            <ExtensionView voices={voices} onNotify={notify} />
           )}
         </main>
       </div>

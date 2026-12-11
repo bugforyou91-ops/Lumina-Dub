@@ -1,4 +1,4 @@
-export type AppView = "studio" | "live" | "history";
+export type AppView = "studio" | "live" | "history" | "extension";
 
 export type SubtitleExportMode = "translated" | "source" | "bilingual";
 
@@ -7,6 +7,10 @@ export type ExportFormat = "mp4" | "webm" | "mov" | "wav";
 export type ExportResolution = "1080p" | "720p" | "480p";
 
 export type LiveAudioSource = "mic" | "system" | "studio";
+
+export type CinemaSubtitleMode = "translated" | "bilingual" | "off";
+
+export type TimeShiftPhase = "idle" | "buffering" | "playing";
 
 export interface SubtitleCue {
   id: string;
@@ -53,6 +57,8 @@ export interface VoiceOption {
 export interface LiveTranscriptTurn {
   id: string;
   timestampMs: number;
+  anchorMediaMs?: number;
+  endMediaMs?: number;
   inputText: string;
   outputText: string;
   isFinal: boolean;

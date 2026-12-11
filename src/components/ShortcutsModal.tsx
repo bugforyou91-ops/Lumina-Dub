@@ -13,6 +13,7 @@ const SHORTCUT_GROUPS = [
       { keys: "⌘ 1", desc: "Chuyển sang Studio Video & Phụ đề" },
       { keys: "⌘ 2", desc: "Chuyển sang Dịch & Lồng tiếng Trực tiếp" },
       { keys: "⌘ 3", desc: "Mở Lịch sử dịch" },
+      { keys: "⌘ 4", desc: "Mở cài đặt & tải Extension Chrome" },
       { keys: "?", desc: "Hiện / ẩn bảng phím tắt" },
     ],
   },

@@ -138,6 +138,71 @@ export function createWavBytesFromPcm16(
 }
 
 /**
+ * Encodes Float32Array (-1..1) into raw little-endian 16-bit PCM ArrayBuffer
+ * for zero-overhead Binary WebSocket streaming.
+ */
+export function float32ToInt16Buffer(samples: Float32Array): ArrayBuffer {
+  const buffer = new ArrayBuffer(samples.length * 2);
+  const view = new DataView(buffer);
+  for (let i = 0; i < samples.length; i++) {
+    const clamped = Math.max(-1, Math.min(1, samples[i]));
+    const int16 = clamped < 0 ? clamped * 0x8000 : clamped * 0x7fff;
+    view.setInt16(i * 2, Math.round(int16), true);
+  }
+  return buffer;
+}
+
+/**
+ * Decodes raw little-endian 16-bit PCM ArrayBuffer (24kHz binary WS frame) into Float32Array.
+ */
+export function int16BufferToFloat32(buffer: ArrayBuffer): Float32Array {
+  const sampleCount = Math.floor(buffer.byteLength / 2);
+  const view = new DataView(buffer);
+  const float32 = new Float32Array(sampleCount);
+  for (let i = 0; i < sampleCount; i++) {
+    float32[i] = view.getInt16(i * 2, true) / 32768;
+  }
+  return float32;
+}
+
+/**
+ * Extracts a [startSec, startSec + durationSec] slice from a decoded AudioBuffer,
+ * mixes to mono, downsamples to 16kHz, and encodes as compact base64 WAV (~32KB/sec).
+ */
+export function extractWavSliceBase64(
+  audioBuffer: AudioBuffer,
+  startSec: number,
+  durationSec: number
+): string {
+  const sampleRate = audioBuffer.sampleRate;
+  const startSample = Math.max(0, Math.floor(startSec * sampleRate));
+  const endSample = Math.min(
+    audioBuffer.length,
+    Math.floor((startSec + durationSec) * sampleRate)
+  );
+  const length = Math.max(0, endSample - startSample);
+  if (length === 0) return "";
+
+  const mono = new Float32Array(length);
+  const channels = audioBuffer.numberOfChannels;
+  for (let ch = 0; ch < channels; ch++) {
+    const channelData = audioBuffer.getChannelData(ch);
+    for (let i = 0; i < length; i++) {
+      mono[i] += channelData[startSample + i] / channels;
+    }
+  }
+
+  const downsampled = downsampleTo16k(mono, sampleRate);
+  const pcm16 = new Int16Array(downsampled.length);
+  for (let i = 0; i < downsampled.length; i++) {
+    const clamped = Math.max(-1, Math.min(1, downsampled[i]));
+    pcm16[i] = Math.round(clamped < 0 ? clamped * 0x8000 : clamped * 0x7fff);
+  }
+  const wavBytes = createWavBytesFromPcm16(pcm16, 16000);
+  return bytesToBase64(wavBytes);
+}
+
+/**
  * Decodes a base64 WAV string into an ArrayBuffer suitable for AudioContext.decodeAudioData.
  */
 export function base64ToArrayBuffer(base64: string): ArrayBuffer {

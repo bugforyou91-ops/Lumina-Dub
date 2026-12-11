@@ -3,9 +3,11 @@ import type { LiveAudioSource, LiveTranscriptTurn } from "../types";
 import {
   computeRmsLevel,
   downsampleTo16k,
-  float32ToInt16Base64,
+  float32ToInt16Buffer,
   int16Base64ToFloat32,
+  int16BufferToFloat32,
 } from "../utils/audioPcm";
+import { computeAdaptivePlaybackRate } from "../utils/timeShiftScheduler";
 
 export interface LiveTranslateConfig {
   targetLanguageCode: string;
@@ -14,6 +16,7 @@ export interface LiveTranslateConfig {
   glossary: string;
   audioSource: LiveAudioSource;
   outputVolume: number;
+  adaptiveCatchUp: boolean;
 }
 
 export function useLiveTranslate(studioVideoRef?: React.RefObject<HTMLVideoElement | null>) {
@@ -24,6 +27,8 @@ export function useLiveTranslate(studioVideoRef?: React.RefObject<HTMLVideoEleme
   const [inputLevel, setInputLevel] = useState(0);
   const [outputLevel, setOutputLevel] = useState(0);
   const [elapsedMs, setElapsedMs] = useState(0);
+  const [queueLagSec, setQueueLagSec] = useState(0);
+  const [reconnecting, setReconnecting] = useState(false);
 
   const wsRef = useRef<WebSocket | null>(null);
   const inputCtxRef = useRef<AudioContext | null>(null);
@@ -36,6 +41,10 @@ export function useLiveTranslate(studioVideoRef?: React.RefObject<HTMLVideoEleme
   const sessionStartedAtRef = useRef<number>(0);
   const timerRef = useRef<number | null>(null);
   const outputVolumeRef = useRef<number>(1);
+  const adaptiveCatchUpRef = useRef<boolean>(true);
+  const activeConfigRef = useRef<LiveTranslateConfig | null>(null);
+  const reconnectAttemptsRef = useRef<number>(0);
+  const reconnectTimeoutRef = useRef<number | null>(null);
   const isStoppingRef = useRef<boolean>(false);
 
   const setOutputVolume = useCallback((vol: number) => {
@@ -43,6 +52,10 @@ export function useLiveTranslate(studioVideoRef?: React.RefObject<HTMLVideoEleme
     if (gainNodeRef.current) {
       gainNodeRef.current.gain.value = vol;
     }
+  }, []);
+
+  const setAdaptiveCatchUp = useCallback((enabled: boolean) => {
+    adaptiveCatchUpRef.current = enabled;
   }, []);
 
   const stopPlaybackQueue = useCallback(() => {
@@ -58,10 +71,19 @@ export function useLiveTranslate(studioVideoRef?: React.RefObject<HTMLVideoEleme
       nextStartTimeRef.current = outputCtxRef.current.currentTime;
     }
     setOutputLevel(0);
+    setQueueLagSec(0);
   }, []);
+
+  const catchUpNow = useCallback(() => {
+    stopPlaybackQueue();
+  }, [stopPlaybackQueue]);
 
   const cleanup = useCallback(() => {
     isStoppingRef.current = true;
+    if (reconnectTimeoutRef.current !== null) {
+      window.clearTimeout(reconnectTimeoutRef.current);
+      reconnectTimeoutRef.current = null;
+    }
     if (timerRef.current !== null) {
       window.clearInterval(timerRef.current);
       timerRef.current = null;
@@ -105,6 +127,8 @@ export function useLiveTranslate(studioVideoRef?: React.RefObject<HTMLVideoEleme
 
     setInputLevel(0);
     setOutputLevel(0);
+    setQueueLagSec(0);
+    setReconnecting(false);
   }, [stopPlaybackQueue]);
 
   useEffect(() => {
@@ -147,8 +171,8 @@ export function useLiveTranslate(studioVideoRef?: React.RefObject<HTMLVideoEleme
 
     const osc1 = ctx.createOscillator();
     osc1.type = "sine";
-    osc1.frequency.setValueAtTime(523.25, now); // C5
-    osc1.frequency.setValueAtTime(659.25, now + 0.14); // E5
+    osc1.frequency.setValueAtTime(523.25, now);
+    osc1.frequency.setValueAtTime(659.25, now + 0.14);
     osc1.connect(gain);
     osc1.start(now);
     osc1.stop(now + 0.36);
@@ -160,6 +184,200 @@ export function useLiveTranslate(studioVideoRef?: React.RefObject<HTMLVideoEleme
     }
   }, []);
 
+  const enqueueOutputPcm = useCallback((floatSamples: Float32Array) => {
+    const outCtx = outputCtxRef.current;
+    const gainNode = gainNodeRef.current;
+    if (!outCtx || !gainNode || floatSamples.length === 0) return;
+
+    setOutputLevel(computeRmsLevel(floatSamples));
+    if (outCtx.state === "suspended") {
+      outCtx.resume().catch(() => {});
+    }
+
+    const lagSec = Math.max(0, nextStartTimeRef.current - outCtx.currentTime);
+    const rate = computeAdaptivePlaybackRate(lagSec, adaptiveCatchUpRef.current);
+
+    const audioBuffer = outCtx.createBuffer(1, floatSamples.length, 24000);
+    audioBuffer.getChannelData(0).set(floatSamples);
+
+    const bufferSource = outCtx.createBufferSource();
+    bufferSource.buffer = audioBuffer;
+    bufferSource.playbackRate.value = rate;
+    bufferSource.connect(gainNode);
+
+    const startAt = Math.max(outCtx.currentTime, nextStartTimeRef.current);
+    bufferSource.start(startAt);
+    nextStartTimeRef.current = startAt + audioBuffer.duration / rate;
+
+    activeSourcesRef.current.push(bufferSource);
+    bufferSource.onended = () => {
+      activeSourcesRef.current = activeSourcesRef.current.filter((s) => s !== bufferSource);
+      if (activeSourcesRef.current.length === 0) {
+        setOutputLevel(0);
+      }
+    };
+  }, []);
+
+  const openWebSocket = useCallback(
+    (config: LiveTranslateConfig, isReconnect = false) => {
+      const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+      const params = new URLSearchParams({
+        targetLanguageCode: config.targetLanguageCode,
+        voiceName: config.voiceName,
+        echoTargetLanguage: String(config.echoTargetLanguage),
+        glossary: config.glossary.trim(),
+      });
+      const ws = new WebSocket(
+        `${proto}//${window.location.host}/ws/live-translate?${params.toString()}`
+      );
+      ws.binaryType = "arraybuffer";
+      wsRef.current = ws;
+
+      ws.onmessage = (event) => {
+        if (isStoppingRef.current) return;
+
+        // Fast-path: raw 24kHz Int16 PCM binary frame directly from server
+        if (event.data instanceof ArrayBuffer) {
+          const floatSamples = int16BufferToFloat32(event.data);
+          enqueueOutputPcm(floatSamples);
+          return;
+        }
+
+        try {
+          const msg = JSON.parse(event.data as string) as {
+            type: string;
+            text?: string;
+            audio?: string;
+            message?: string;
+          };
+
+          if (msg.type === "ready") {
+            reconnectAttemptsRef.current = 0;
+            setReconnecting(false);
+            if (!isReconnect) {
+              sessionStartedAtRef.current = Date.now();
+              setStatus("live");
+              if (timerRef.current !== null) window.clearInterval(timerRef.current);
+              timerRef.current = window.setInterval(() => {
+                setElapsedMs(Date.now() - sessionStartedAtRef.current);
+                if (outputCtxRef.current) {
+                  const lag = Math.max(
+                    0,
+                    nextStartTimeRef.current - outputCtxRef.current.currentTime
+                  );
+                  setQueueLagSec(Number(lag.toFixed(1)));
+                }
+              }, 250);
+            }
+            return;
+          }
+
+          if (msg.type === "error") {
+            setErrorMessage(msg.message || "Lỗi kết nối phiên dịch thời gian thực.");
+            setStatus("error");
+            cleanup();
+            return;
+          }
+
+          if (msg.type === "interrupted") {
+            stopPlaybackQueue();
+            return;
+          }
+
+          if (msg.type === "audio" && msg.audio) {
+            enqueueOutputPcm(int16Base64ToFloat32(msg.audio));
+            return;
+          }
+
+          if (msg.type === "inputTranscript" && msg.text) {
+            const chunk = msg.text;
+            const nowOffset = Math.max(0, Date.now() - sessionStartedAtRef.current);
+            setTurns((prev) => {
+              const last = prev[prev.length - 1];
+              if (last && !last.isFinal) {
+                return [
+                  ...prev.slice(0, -1),
+                  { ...last, inputText: `${last.inputText}${chunk}` },
+                ];
+              }
+              return [
+                ...prev,
+                {
+                  id: `turn-${Date.now()}-${prev.length}`,
+                  timestampMs: nowOffset,
+                  inputText: chunk,
+                  outputText: "",
+                  isFinal: false,
+                },
+              ];
+            });
+            return;
+          }
+
+          if (msg.type === "outputTranscript" && msg.text) {
+            const chunk = msg.text;
+            const nowOffset = Math.max(0, Date.now() - sessionStartedAtRef.current);
+            setTurns((prev) => {
+              const last = prev[prev.length - 1];
+              if (last && !last.isFinal) {
+                return [
+                  ...prev.slice(0, -1),
+                  { ...last, outputText: `${last.outputText}${chunk}` },
+                ];
+              }
+              return [
+                ...prev,
+                {
+                  id: `turn-${Date.now()}-${prev.length}`,
+                  timestampMs: nowOffset,
+                  inputText: "",
+                  outputText: chunk,
+                  isFinal: false,
+                },
+              ];
+            });
+            return;
+          }
+
+          if (msg.type === "turnComplete") {
+            setTurns((prev) => {
+              const last = prev[prev.length - 1];
+              if (!last || last.isFinal) return prev;
+              return [...prev.slice(0, -1), { ...last, isFinal: true }];
+            });
+          }
+        } catch {
+          // Ignore unparseable messages
+        }
+      };
+
+      ws.onerror = () => {
+        if (!isStoppingRef.current && reconnectAttemptsRef.current >= 3) {
+          setErrorMessage("Mất kết nối WebSocket đến máy chủ dịch thời gian thực.");
+          setStatus("error");
+          cleanup();
+        }
+      };
+
+      ws.onclose = () => {
+        if (isStoppingRef.current) return;
+        if (activeConfigRef.current && reconnectAttemptsRef.current < 4) {
+          reconnectAttemptsRef.current += 1;
+          setReconnecting(true);
+          reconnectTimeoutRef.current = window.setTimeout(() => {
+            if (!isStoppingRef.current && activeConfigRef.current) {
+              openWebSocket(activeConfigRef.current, true);
+            }
+          }, 800);
+          return;
+        }
+        setStatus((prev) => (prev === "error" ? "error" : "idle"));
+        cleanup();
+      };
+    },
+    [cleanup, enqueueOutputPcm, stopPlaybackQueue]
+  );
+
   const start = useCallback(
     async (config: LiveTranslateConfig) => {
       cleanup();
@@ -167,10 +385,12 @@ export function useLiveTranslate(studioVideoRef?: React.RefObject<HTMLVideoEleme
       setErrorMessage(null);
       setDisplayCaptureBlocked(false);
       setStatus("connecting");
+      activeConfigRef.current = config;
       outputVolumeRef.current = config.outputVolume;
+      adaptiveCatchUpRef.current = config.adaptiveCatchUp;
+      reconnectAttemptsRef.current = 0;
 
       // Unlock 24kHz playback AudioContext synchronously within the click gesture
-      // BEFORE awaiting getUserMedia/getDisplayMedia (critical on macOS Safari & Chrome).
       const AudioCtx =
         window.AudioContext ||
         (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
@@ -185,7 +405,6 @@ export function useLiveTranslate(studioVideoRef?: React.RefObject<HTMLVideoEleme
       nextStartTimeRef.current = outputCtx.currentTime;
 
       try {
-        // Acquire audio stream based on selected source
         let stream: MediaStream;
         if (config.audioSource === "mic") {
           stream = await navigator.mediaDevices.getUserMedia({
@@ -213,18 +432,17 @@ export function useLiveTranslate(studioVideoRef?: React.RefObject<HTMLVideoEleme
               "Chưa bật tùy chọn 'Chia sẻ âm thanh' (Share tab/system audio) trong hộp thoại macOS. Vui lòng thử lại và tích chọn chia sẻ âm thanh."
             );
           }
-          // Stop unnecessary video track while keeping audio track alive
+          // Stop video track immediately: never duplicate the YouTube/movie player!
           displayStream.getVideoTracks().forEach((t) => t.stop());
           stream = new MediaStream(audioTracks);
         } else {
-          // Capture audio directly from loaded studio video element
           const videoEl = studioVideoRef?.current;
           const captureFn = videoEl
             ? (videoEl as HTMLVideoElement & { captureStream?: () => MediaStream }).captureStream
             : undefined;
           if (!videoEl || !captureFn) {
             throw new Error(
-              "Chưa tải file video cục bộ trong Studio Video. Hãy tải lên một tệp video trong Studio hoặc chọn nguồn Micro / Âm thanh nền tảng."
+              "Chưa tải file video cục bộ trong Studio Video. Hãy tải lên một tệp video trong Studio (⌘1) và dùng chế độ Phát cuốn chiếu 1 trình phát."
             );
           }
           const captured = captureFn.call(videoEl);
@@ -237,7 +455,6 @@ export function useLiveTranslate(studioVideoRef?: React.RefObject<HTMLVideoEleme
 
         streamRef.current = stream;
 
-        // Input: 16kHz AudioContext for Live API PCM capture
         const inputCtx = new AudioCtx({ sampleRate: 16000 });
         await inputCtx.resume();
         inputCtxRef.current = inputCtx;
@@ -247,185 +464,40 @@ export function useLiveTranslate(studioVideoRef?: React.RefObject<HTMLVideoEleme
         }
         nextStartTimeRef.current = outputCtx.currentTime;
 
-        const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-        const params = new URLSearchParams({
-          targetLanguageCode: config.targetLanguageCode,
-          voiceName: config.voiceName,
-          echoTargetLanguage: String(config.echoTargetLanguage),
-          glossary: config.glossary.trim(),
-        });
-        const ws = new WebSocket(`${proto}//${window.location.host}/ws/live-translate?${params.toString()}`);
-        wsRef.current = ws;
-
         const sourceNode = inputCtx.createMediaStreamSource(stream);
-        const processor = inputCtx.createScriptProcessor(4096, 1, 1);
+        // 1024 samples @ 16kHz = 64ms ultra-low-latency audio packets (4x faster than 4096)
+        const processor = inputCtx.createScriptProcessor(1024, 1, 1);
         processorRef.current = processor;
 
-        // Connect through muted gain node so mic isn't echoed back locally
         const silentSink = inputCtx.createGain();
         silentSink.gain.value = 0;
         sourceNode.connect(processor);
         processor.connect(silentSink);
         silentSink.connect(inputCtx.destination);
 
+        let lastMeterPerf = 0;
         processor.onaudioprocess = (ev) => {
           if (isStoppingRef.current) return;
           const activeWs = wsRef.current;
           if (!activeWs || activeWs.readyState !== WebSocket.OPEN) return;
 
           const inputData = ev.inputBuffer.getChannelData(0);
-          setInputLevel(computeRmsLevel(inputData));
+          const now = performance.now();
+          if (now - lastMeterPerf >= 80) {
+            lastMeterPerf = now;
+            setInputLevel(computeRmsLevel(inputData));
+          }
 
           const samples16k =
             inputCtx.sampleRate === 16000
               ? inputData
               : downsampleTo16k(inputData, inputCtx.sampleRate);
-          const base64Audio = float32ToInt16Base64(samples16k);
-          activeWs.send(JSON.stringify({ audio: base64Audio }));
+          // Send raw 16-bit PCM binary frame directly (zero JSON/Base64 overhead)
+          activeWs.send(float32ToInt16Buffer(samples16k));
         };
 
-        ws.onmessage = (event) => {
-          if (isStoppingRef.current) return;
-          try {
-            const msg = JSON.parse(event.data as string) as {
-              type: string;
-              text?: string;
-              audio?: string;
-              message?: string;
-            };
+        openWebSocket(config, false);
 
-            if (msg.type === "ready") {
-              sessionStartedAtRef.current = Date.now();
-              setStatus("live");
-              if (timerRef.current !== null) window.clearInterval(timerRef.current);
-              timerRef.current = window.setInterval(() => {
-                setElapsedMs(Date.now() - sessionStartedAtRef.current);
-              }, 250);
-              return;
-            }
-
-            if (msg.type === "error") {
-              setErrorMessage(msg.message || "Lỗi kết nối phiên dịch thời gian thực.");
-              setStatus("error");
-              cleanup();
-              return;
-            }
-
-            if (msg.type === "interrupted") {
-              stopPlaybackQueue();
-              return;
-            }
-
-            if (msg.type === "audio" && msg.audio && outputCtxRef.current && gainNodeRef.current) {
-              const floatSamples = int16Base64ToFloat32(msg.audio);
-              if (floatSamples.length > 0) {
-                setOutputLevel(computeRmsLevel(floatSamples));
-                const outCtx = outputCtxRef.current;
-                if (outCtx.state === "suspended") {
-                  outCtx.resume().catch(() => {});
-                }
-                const audioBuffer = outCtx.createBuffer(1, floatSamples.length, 24000);
-                audioBuffer.getChannelData(0).set(floatSamples);
-
-                const bufferSource = outCtx.createBufferSource();
-                bufferSource.buffer = audioBuffer;
-                bufferSource.connect(gainNodeRef.current);
-
-                const startAt = Math.max(outCtx.currentTime, nextStartTimeRef.current);
-                bufferSource.start(startAt);
-                nextStartTimeRef.current = startAt + audioBuffer.duration;
-
-                activeSourcesRef.current.push(bufferSource);
-                bufferSource.onended = () => {
-                  activeSourcesRef.current = activeSourcesRef.current.filter(
-                    (s) => s !== bufferSource
-                  );
-                  if (activeSourcesRef.current.length === 0) {
-                    setOutputLevel(0);
-                  }
-                };
-              }
-              return;
-            }
-
-            if (msg.type === "inputTranscript" && msg.text) {
-              const chunk = msg.text;
-              const nowOffset = Math.max(0, Date.now() - sessionStartedAtRef.current);
-              setTurns((prev) => {
-                const last = prev[prev.length - 1];
-                if (last && !last.isFinal) {
-                  return [
-                    ...prev.slice(0, -1),
-                    { ...last, inputText: `${last.inputText}${chunk}` },
-                  ];
-                }
-                return [
-                  ...prev,
-                  {
-                    id: `turn-${Date.now()}-${prev.length}`,
-                    timestampMs: nowOffset,
-                    inputText: chunk,
-                    outputText: "",
-                    isFinal: false,
-                  },
-                ];
-              });
-              return;
-            }
-
-            if (msg.type === "outputTranscript" && msg.text) {
-              const chunk = msg.text;
-              const nowOffset = Math.max(0, Date.now() - sessionStartedAtRef.current);
-              setTurns((prev) => {
-                const last = prev[prev.length - 1];
-                if (last && !last.isFinal) {
-                  return [
-                    ...prev.slice(0, -1),
-                    { ...last, outputText: `${last.outputText}${chunk}` },
-                  ];
-                }
-                return [
-                  ...prev,
-                  {
-                    id: `turn-${Date.now()}-${prev.length}`,
-                    timestampMs: nowOffset,
-                    inputText: "",
-                    outputText: chunk,
-                    isFinal: false,
-                  },
-                ];
-              });
-              return;
-            }
-
-            if (msg.type === "turnComplete") {
-              setTurns((prev) => {
-                const last = prev[prev.length - 1];
-                if (!last || last.isFinal) return prev;
-                return [...prev.slice(0, -1), { ...last, isFinal: true }];
-              });
-            }
-          } catch {
-            // Ignore unparseable messages
-          }
-        };
-
-        ws.onerror = () => {
-          if (!isStoppingRef.current) {
-            setErrorMessage("Mất kết nối WebSocket đến máy chủ dịch thời gian thực.");
-            setStatus("error");
-            cleanup();
-          }
-        };
-
-        ws.onclose = () => {
-          if (!isStoppingRef.current) {
-            setStatus((prev) => (prev === "error" ? "error" : "idle"));
-            cleanup();
-          }
-        };
-
-        // Handle user stopping screen/tab share via browser native stop button
         stream.getAudioTracks()[0]?.addEventListener("ended", () => {
           stop();
         });
@@ -459,7 +531,7 @@ export function useLiveTranslate(studioVideoRef?: React.RefObject<HTMLVideoEleme
         cleanup();
       }
     },
-    [cleanup, stop, stopPlaybackQueue, studioVideoRef]
+    [cleanup, openWebSocket, stop, studioVideoRef]
   );
 
   return {
@@ -470,11 +542,15 @@ export function useLiveTranslate(studioVideoRef?: React.RefObject<HTMLVideoEleme
     inputLevel,
     outputLevel,
     elapsedMs,
+    queueLagSec,
+    reconnecting,
     start,
     stop,
     clearError,
     clearTurns,
+    catchUpNow,
     setOutputVolume,
+    setAdaptiveCatchUp,
     testSpeaker,
   };
 }

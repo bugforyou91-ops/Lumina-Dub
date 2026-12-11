@@ -1,0 +1,11 @@
+{
+  "serverUrl": "https://ais-pre-euw57fhrvx4g4k7t2uxro6-187070713208.asia-northeast1.run.app",
+  "targetLanguage": "vi",
+  "voiceName": "Kore",
+  "dubbingStyle": "Tự nhiên, mạch lạc, giàu cảm xúc, phù hợp lồng tiếng video",
+  "chunkDurationSec": 18,
+  "originalVolumeRatio": 0.2,
+  "dubVolume": 1.0,
+  "subtitleMode": "translated",
+  "glossary": "macOS, Lumina, AI"
+}

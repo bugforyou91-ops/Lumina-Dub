@@ -1,7 +1,8 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   FileUp,
   Languages,
+  Loader2,
   Merge,
   Pause,
   Play,
@@ -13,11 +14,13 @@ import {
   Scissors,
   Search,
   Sparkles,
+  Square,
   Trash2,
   Undo2,
   Upload,
   Volume2,
   Wand2,
+  Zap,
   AlertCircle,
 } from "lucide-react";
 import type {
@@ -43,7 +46,13 @@ import {
   splitSubtitleCue,
   validateSubtitleCue,
 } from "../utils/srt";
-import { base64ToArrayBuffer } from "../utils/audioPcm";
+import { base64ToArrayBuffer, extractWavSliceBase64 } from "../utils/audioPcm";
+import {
+  computeDuckingVolume,
+  computeRollingChunkWindows,
+  mergeRollingChunkCues,
+  type RollingChunkWindow,
+} from "../utils/timeShiftScheduler";
 
 interface StudioViewProps {
   project: DubbingProject;
@@ -63,6 +72,7 @@ interface StudioViewProps {
   canUndo: boolean;
   canRedo: boolean;
   isPlaying: boolean;
+  onSetIsPlaying: (playing: boolean) => void;
   onTogglePlay: () => void;
   currentTimeMs: number;
   onSeekMs: (ms: number) => void;
@@ -87,6 +97,7 @@ export function StudioView({
   canUndo,
   canRedo,
   isPlaying,
+  onSetIsPlaying,
   onTogglePlay,
   currentTimeMs,
   onSeekMs,
@@ -107,6 +118,16 @@ export function StudioView({
   const [dubbingCueId, setDubbingCueId] = useState<string | null>(null);
   const [apiError, setApiError] = useState<string | null>(null);
 
+  // Single-Player Rolling Pre-Buffer Dubbing state (15s / 20s)
+  const [rollingChunkSec, setRollingChunkSec] = useState<15 | 20>(20);
+  const [rollingActive, setRollingActive] = useState(false);
+  const [rollingLoading, setRollingLoading] = useState<{
+    rangeLabel: string;
+    step: string;
+  } | null>(null);
+  const [rollingBgStatus, setRollingBgStatus] = useState<string | null>(null);
+  const [isDubSpeaking, setIsDubSpeaking] = useState(false);
+
   const mediaInputRef = useRef<HTMLInputElement | null>(null);
   const srtInputRef = useRef<HTMLInputElement | null>(null);
   const studioAudioCtxRef = useRef<AudioContext | null>(null);
@@ -115,6 +136,12 @@ export function StudioView({
   const lastPlayedCueIdRef = useRef<string | null>(null);
   const projectRef = useRef<DubbingProject>(project);
   projectRef.current = project;
+
+  const decodedAudioCacheRef = useRef<{ file: File; buffer: AudioBuffer } | null>(null);
+  const rollingSessionIdRef = useRef<number>(0);
+  const rollingWindowsRef = useRef<RollingChunkWindow[]>([]);
+  const completedWindowsRef = useRef<Set<number>>(new Set());
+  const inFlightWindowsRef = useRef<Set<number>>(new Set());
 
   const ensureStudioAudioCtx = () => {
     const AudioCtx =
@@ -146,6 +173,7 @@ export function StudioView({
       }
       activeAudioSourceRef.current = null;
     }
+    setIsDubSpeaking(false);
   };
 
   const playWavBase64 = async (base64: string, rate = 1) => {
@@ -162,9 +190,11 @@ export function StudioView({
       src.connect(studioGainRef.current ?? ctx.destination);
       src.start();
       activeAudioSourceRef.current = src;
+      setIsDubSpeaking(true);
       src.onended = () => {
         if (activeAudioSourceRef.current === src) {
           activeAudioSourceRef.current = null;
+          setIsDubSpeaking(false);
         }
       };
     } catch {
@@ -172,7 +202,9 @@ export function StudioView({
       const audio = new Audio(`data:audio/wav;base64,${base64}`);
       audio.volume = dubVolume;
       audio.playbackRate = rate;
-      audio.play().catch(() => {});
+      setIsDubSpeaking(true);
+      audio.onended = () => setIsDubSpeaking(false);
+      audio.play().catch(() => setIsDubSpeaking(false));
     }
   };
 
@@ -184,23 +216,40 @@ export function StudioView({
 
   useEffect(() => {
     return () => {
+      rollingSessionIdRef.current += 1;
       stopActiveDubSource();
       studioAudioCtxRef.current?.close().catch(() => {});
     };
   }, []);
+
+  // Reset rolling pipeline when switching projects or replacing uploaded video
+  useEffect(() => {
+    rollingSessionIdRef.current += 1;
+    setRollingActive(false);
+    setRollingLoading(null);
+    setRollingBgStatus(null);
+    completedWindowsRef.current.clear();
+    inFlightWindowsRef.current.clear();
+    rollingWindowsRef.current = [];
+  }, [project.id, videoFile]);
 
   const ttsVoices = useMemo(
     () => voices.filter((v) => !v.realtimeOnly),
     [voices]
   );
 
-  // Sync video element volume and playback speed
+  // Sync video element volume (with automatic Auto-Ducking when AI dubbing speaks) and playback speed
   useEffect(() => {
     const el = videoRef.current;
     if (!el) return;
-    el.volume = originalVolume;
+    el.volume = computeDuckingVolume({
+      baseOriginalVolume: originalVolume,
+      isDubSpeaking,
+      autoDucking: true,
+      duckRatio: 0.25,
+    });
     el.playbackRate = playbackRate;
-  }, [originalVolume, playbackRate, videoRef, videoUrl]);
+  }, [isDubSpeaking, originalVolume, playbackRate, videoRef, videoUrl]);
 
   // Trigger dubbed WAV playback automatically when playhead enters a cue with generated audio
   const activeCue = useMemo(
@@ -588,9 +637,253 @@ export function StudioView({
     }
   };
 
+  const stopRollingDub = useCallback(() => {
+    rollingSessionIdRef.current += 1;
+    setRollingActive(false);
+    setRollingLoading(null);
+    setRollingBgStatus(null);
+    inFlightWindowsRef.current.clear();
+  }, []);
+
+  const getOrDecodeUploadedAudio = useCallback(async (file: File): Promise<AudioBuffer> => {
+    if (decodedAudioCacheRef.current && decodedAudioCacheRef.current.file === file) {
+      return decodedAudioCacheRef.current.buffer;
+    }
+    const arrayBuffer = await file.arrayBuffer();
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+    const decodeCtx = new AudioCtx();
+    try {
+      const decoded = await decodeCtx.decodeAudioData(arrayBuffer);
+      decodedAudioCacheRef.current = { file, buffer: decoded };
+      return decoded;
+    } finally {
+      decodeCtx.close().catch(() => {});
+    }
+  }, []);
+
+  const processRollingWindow = useCallback(
+    async (win: RollingChunkWindow, sessionId: number, blockingOverlay: boolean): Promise<boolean> => {
+      if (completedWindowsRef.current.has(win.index)) return true;
+      if (inFlightWindowsRef.current.has(win.index)) return false;
+
+      inFlightWindowsRef.current.add(win.index);
+      const rangeLabel = `${formatShortTime(win.startMs)} – ${formatShortTime(win.endMs)}`;
+
+      if (blockingOverlay) {
+        setRollingLoading({
+          rangeLabel,
+          step: videoFile
+            ? "Đang trích âm thanh 16 kHz, dịch & tạo giọng lồng tiếng AI..."
+            : "Đang tổng hợp giọng lồng tiếng AI tự nhiên...",
+        });
+      } else {
+        setRollingBgStatus(`Đang cuốn chiếu ${rangeLabel}...`);
+      }
+
+      try {
+        const latestProj = projectRef.current;
+        const resolvedVoice = latestProj.voiceName === "mirror" ? "Kore" : latestProj.voiceName;
+
+        if (videoFile) {
+          // Single-Player Uploaded Video: extract compact ~640KB WAV slice & transcribe+translate+TTS in one call
+          const decoded = await getOrDecodeUploadedAudio(videoFile);
+          if (rollingSessionIdRef.current !== sessionId) return false;
+
+          const wavBase64 = extractWavSliceBase64(
+            decoded,
+            win.startMs / 1000,
+            win.durationMs / 1000
+          );
+          if (wavBase64) {
+            const resp = await fetch("/api/process-rolling-chunk", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                audioBase64: wavBase64,
+                mimeType: "audio/wav",
+                chunkStartMs: win.startMs,
+                chunkDurationMs: win.durationMs,
+                sourceLanguage: latestProj.sourceLanguage,
+                targetLanguage: latestProj.targetLanguage,
+                voiceName: resolvedVoice,
+                dubbingStyle: latestProj.dubbingStyle,
+                glossary: latestProj.glossary,
+              }),
+            });
+            const data = await resp.json();
+            if (!resp.ok) {
+              throw new Error(data.error || "Không thể xử lý phân đoạn lồng tiếng cuốn chiếu.");
+            }
+            if (rollingSessionIdRef.current !== sessionId) return false;
+
+            const incomingCues = (data.cues ?? []) as SubtitleCue[];
+            const curr = projectRef.current;
+            const merged = mergeRollingChunkCues(curr.cues, incomingCues, win.startMs, win.endMs);
+            onUpdateProject(
+              { ...curr, cues: merged, updatedAt: new Date().toISOString() },
+              false
+            );
+          }
+        } else {
+          // Demo / Pre-subtitled Project: synthesize cues inside [win.startMs, win.endMs) with 2-way concurrency
+          const curr = projectRef.current;
+          const targetCues = curr.cues.filter(
+            (c) =>
+              c.startMs >= win.startMs &&
+              c.startMs < win.endMs &&
+              !c.dubAudioBase64 &&
+              (c.translatedText.trim() || c.sourceText.trim())
+          );
+
+          let cursor = 0;
+          const dubWorker = async () => {
+            while (cursor < targetCues.length) {
+              if (rollingSessionIdRef.current !== sessionId) return;
+              const cue = targetCues[cursor];
+              cursor += 1;
+              const text = cue.translatedText.trim() || cue.sourceText.trim();
+              const resp = await fetch("/api/dub-segment", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                  text,
+                  voiceName: resolvedVoice,
+                  style: projectRef.current.dubbingStyle,
+                }),
+              });
+              const data = await resp.json();
+              if (!resp.ok) {
+                throw new Error(data.error || "Không thể tạo giọng đọc AI.");
+              }
+              if (rollingSessionIdRef.current !== sessionId) return;
+              const latest = projectRef.current;
+              const nextCues = latest.cues.map((c) =>
+                c.id === cue.id ? { ...c, dubAudioBase64: data.audioBase64 as string } : c
+              );
+              onUpdateProject({ ...latest, cues: nextCues }, false);
+            }
+          };
+
+          await Promise.all(
+            Array.from({ length: Math.min(2, targetCues.length) }, () => dubWorker())
+          );
+        }
+
+        if (rollingSessionIdRef.current !== sessionId) return false;
+        completedWindowsRef.current.add(win.index);
+        setRollingBgStatus(`Đã đệm sẵn tới ${formatShortTime(win.endMs)}`);
+        return true;
+      } catch (err) {
+        if (rollingSessionIdRef.current === sessionId) {
+          setApiError(
+            err instanceof Error ? err.message : "Lỗi xử lý lồng tiếng cuốn chiếu."
+          );
+          stopRollingDub();
+        }
+        return false;
+      } finally {
+        inFlightWindowsRef.current.delete(win.index);
+        if (blockingOverlay && rollingSessionIdRef.current === sessionId) {
+          setRollingLoading(null);
+        }
+      }
+    },
+    [getOrDecodeUploadedAudio, onUpdateProject, stopRollingDub, videoFile]
+  );
+
+  // Start Single-Player Rolling Pre-Buffer Dubbing: pause -> pre-load first 15-20s -> auto-play synced -> roll next chunks
+  const handleStartRollingDub = async () => {
+    if (rollingActive) {
+      stopRollingDub();
+      onSetIsPlaying(false);
+      onNotify("Đã dừng chế độ phát cuốn chiếu.");
+      return;
+    }
+
+    ensureStudioAudioCtx();
+    setApiError(null);
+    onSetIsPlaying(false);
+    stopActiveDubSource();
+
+    const sessionId = rollingSessionIdRef.current + 1;
+    rollingSessionIdRef.current = sessionId;
+    completedWindowsRef.current.clear();
+    inFlightWindowsRef.current.clear();
+
+    const startFromMs = currentTimeMs >= project.durationMs - 1000 ? 0 : Math.max(0, Math.round(currentTimeMs));
+    const windows = computeRollingChunkWindows(
+      Math.max(project.durationMs, 10000),
+      startFromMs,
+      rollingChunkSec * 1000
+    );
+    if (windows.length === 0) return;
+
+    rollingWindowsRef.current = windows;
+    setRollingActive(true);
+
+    // 1. Keep SINGLE video paused while pre-processing Segment 0 (first 15-20s)
+    const firstWin = windows[0];
+    const ok = await processRollingWindow(firstWin, sessionId, true);
+    if (!ok || rollingSessionIdRef.current !== sessionId) return;
+
+    // 2. Segment 0 ready -> seek to exact start & auto-play SINGLE player 100% synced!
+    onSeekMs(firstWin.startMs);
+    lastPlayedCueIdRef.current = null;
+    onSetIsPlaying(true);
+    onNotify(
+      `Đoạn đầu (${formatShortTime(firstWin.startMs)}–${formatShortTime(firstWin.endMs)}) đã sẵn sàng — đang phát khớp tiếng và tự cuốn chiếu tiếp!`
+    );
+
+    // 3. Immediately begin rolling Segment 1 in the background while Segment 0 plays
+    if (windows.length > 1) {
+      processRollingWindow(windows[1], sessionId, false);
+    }
+  };
+
+  // Rolling watcher: as the SINGLE player advances, ensure next chunk is pre-processed ahead
+  // and pause cleanly with loading overlay if playhead reaches an unfinished chunk (e.g. after seeking)
+  useEffect(() => {
+    if (!rollingActive) return;
+    const windows = rollingWindowsRef.current;
+    if (windows.length === 0) return;
+
+    const sessionId = rollingSessionIdRef.current;
+    const activeWin =
+      windows.find((w) => currentTimeMs >= w.startMs && currentTimeMs < w.endMs) ??
+      windows[windows.length - 1];
+    if (!activeWin) return;
+
+    if (!completedWindowsRef.current.has(activeWin.index)) {
+      // Playhead reached an unbuffered chunk (e.g. user seeked ahead) -> pause single player & load
+      if (isPlaying) {
+        onSetIsPlaying(false);
+      }
+      if (!inFlightWindowsRef.current.has(activeWin.index)) {
+        processRollingWindow(activeWin, sessionId, true).then((ok) => {
+          if (ok && rollingSessionIdRef.current === sessionId) {
+            onSetIsPlaying(true);
+          }
+        });
+      }
+      return;
+    }
+
+    // Current window is ready — trigger next window in the background if not yet started
+    const nextWin = windows[activeWin.index + 1];
+    if (
+      nextWin &&
+      !completedWindowsRef.current.has(nextWin.index) &&
+      !inFlightWindowsRef.current.has(nextWin.index)
+    ) {
+      processRollingWindow(nextWin, sessionId, false);
+    }
+  }, [currentTimeMs, isPlaying, onSetIsPlaying, processRollingWindow, rollingActive]);
+
   const handlePlayClick = () => {
     ensureStudioAudioCtx();
-    if (!isPlaying && !videoUrl && project.cues.length > 0 && !dubbingAllProgress) {
+    if (!isPlaying && !videoUrl && project.cues.length > 0 && !dubbingAllProgress && !rollingActive) {
       const targetCue = activeCue ?? project.cues[0];
       if (targetCue && !targetCue.dubAudioBase64 && dubbingCueId !== targetCue.id) {
         onNotify("Đang tạo giọng AI cho đoạn đang phát...");
@@ -655,8 +948,32 @@ export function StudioView({
               </div>
             )}
 
+            {/* Single-Player Rolling Pre-Buffer Loading Overlay */}
+            {rollingLoading && (
+              <div className="absolute inset-0 z-20 flex flex-col items-center justify-center bg-black/80 px-6 text-center backdrop-blur-xs">
+                <div className="flex max-w-sm flex-col items-center gap-3">
+                  <Loader2 className="h-7 w-7 animate-spin text-[#4CA6FF]" />
+                  <div>
+                    <p className="text-sm font-semibold text-white">
+                      Đang xử lý trước đoạn {rollingLoading.rangeLabel}
+                    </p>
+                    <p className="mt-1 text-xs leading-relaxed text-neutral-300">
+                      {rollingLoading.step} Video sẽ tự động phát khớp 100% ngay khi xong.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={stopRollingDub}
+                    className="mt-1 rounded-lg border border-white/20 bg-white/10 px-3 py-1.5 text-xs font-medium text-white transition-colors hover:bg-white/20"
+                  >
+                    Hủy chờ
+                  </button>
+                </div>
+              </div>
+            )}
+
             {/* Measured contrast subtitle overlay */}
-            {overlayMode !== "hidden" && activeCue && (
+            {overlayMode !== "hidden" && activeCue && !rollingLoading && (
               <div className="pointer-events-none absolute inset-x-4 bottom-4 flex justify-center sm:bottom-6">
                 <div className="max-w-[90%] rounded-lg bg-black/78 px-4 py-2 text-center backdrop-blur-[2px]">
                   {(overlayMode === "translated" || overlayMode === "bilingual") && (
@@ -764,6 +1081,11 @@ export function StudioView({
                 <span className="ml-2 font-mono text-xs text-neutral-300 tabular-nums">
                   {formatShortTime(currentTimeMs)} / {formatShortTime(project.durationMs)}
                 </span>
+                {rollingActive && rollingBgStatus && (
+                  <span className="ml-2 hidden text-[11px] font-medium text-[#4CA6FF] sm:inline">
+                    · {rollingBgStatus}
+                  </span>
+                )}
               </div>
 
               <div className="flex items-center gap-2">
@@ -934,30 +1256,65 @@ export function StudioView({
             </div>
           </div>
 
-          {/* Primary AI Actions + Audio Mixers */}
+          {/* Primary AI Actions + Rolling Pre-Buffer Playback + Audio Mixers */}
           <div className="mt-4 flex flex-col gap-3 border-t border-neutral-200 pt-4 dark:border-neutral-800">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div className="flex flex-wrap items-center gap-2">
+                <div className="inline-flex items-center overflow-hidden rounded-lg border border-[#0071E3]">
+                  <button
+                    type="button"
+                    disabled={Boolean(dubbingAllProgress) || (!videoFile && project.cues.length === 0)}
+                    onClick={handleStartRollingDub}
+                    className={`inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium transition-colors disabled:opacity-50 whitespace-nowrap ${
+                      rollingActive
+                        ? "bg-red-600 text-white hover:bg-red-700"
+                        : "bg-[#0071E3] text-white hover:bg-[#0062C4]"
+                    }`}
+                  >
+                    {rollingActive ? (
+                      <>
+                        <Square className="h-3 w-3 fill-current" />
+                        Dừng cuốn chiếu
+                      </>
+                    ) : (
+                      <>
+                        <Zap className="h-3.5 w-3.5" />
+                        Phát cuốn chiếu ({rollingChunkSec}s)
+                      </>
+                    )}
+                  </button>
+                  {!rollingActive && (
+                    <button
+                      type="button"
+                      onClick={() => setRollingChunkSec((prev) => (prev === 20 ? 15 : 20))}
+                      title="Đổi độ dài mỗi phân đoạn đệm trước (15s / 20s)"
+                      className="border-l border-white/25 bg-[#0062C4] px-2 py-2 font-mono text-[11px] font-medium text-white hover:bg-[#0054A8]"
+                    >
+                      {rollingChunkSec === 20 ? "15s" : "20s"}
+                    </button>
+                  )}
+                </div>
+
                 <button
                   type="button"
                   disabled={translating || project.cues.length === 0}
                   onClick={handleAutoTranslateCues}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-neutral-200 bg-neutral-50 px-3.5 py-2 text-xs font-medium text-neutral-800 transition-colors hover:bg-neutral-100 disabled:opacity-50 dark:border-neutral-700 dark:bg-neutral-900 dark:text-neutral-100 dark:hover:bg-neutral-800 whitespace-nowrap"
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-neutral-200 bg-neutral-50 px-3 py-2 text-xs font-medium text-neutral-800 transition-colors hover:bg-neutral-100 disabled:opacity-50 dark:border-neutral-700 dark:bg-neutral-900 dark:text-neutral-100 dark:hover:bg-neutral-800 whitespace-nowrap"
                 >
                   <Languages className="h-3.5 w-3.5" />
-                  {translating ? "Đang dịch AI..." : "Dịch tự động toàn bộ"}
+                  {translating ? "Đang dịch AI..." : "Dịch toàn bộ"}
                 </button>
 
                 <button
                   type="button"
-                  disabled={Boolean(dubbingAllProgress) || project.cues.length === 0}
+                  disabled={Boolean(dubbingAllProgress) || project.cues.length === 0 || rollingActive}
                   onClick={() => handleDubAllCues(true)}
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-[#0071E3] px-3.5 py-2 text-xs font-medium text-white transition-colors hover:bg-[#0062C4] disabled:opacity-50 whitespace-nowrap"
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-neutral-200 bg-neutral-50 px-3 py-2 text-xs font-medium text-neutral-800 transition-colors hover:bg-neutral-100 disabled:opacity-50 dark:border-neutral-700 dark:bg-neutral-900 dark:text-neutral-100 dark:hover:bg-neutral-800 whitespace-nowrap"
                 >
                   <Wand2 className="h-3.5 w-3.5" />
                   {dubbingAllProgress
                     ? `Đang lồng tiếng ${dubbingAllProgress}...`
-                    : "Lồng tiếng AI toàn bộ"}
+                    : "Lồng tiếng toàn bộ"}
                 </button>
               </div>
 

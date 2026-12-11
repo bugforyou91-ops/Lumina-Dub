@@ -1,9 +1,11 @@
 import "dotenv/config";
 import express from "express";
+import fs from "fs";
 import http from "http";
 import path from "path";
 import { fileURLToPath } from "url";
 import { WebSocketServer, WebSocket } from "ws";
+import { buildZipArchive, generateLuminaIconPng } from "./src/utils/zipBuilder";
 import {
   GoogleGenAI,
   LiveServerMessage,
@@ -101,7 +103,26 @@ interface IncomingSubtitleCue {
 
 async function startServer() {
   const app = express();
+  app.set("trust proxy", true);
   app.use(express.json({ limit: "40mb" }));
+
+  // Allow Chrome Extension (chrome-extension://) and cross-origin requests to /api/* with credentials
+  app.use("/api", (req, res, next) => {
+    const origin = req.headers.origin;
+    if (origin) {
+      res.setHeader("Access-Control-Allow-Origin", origin);
+      res.setHeader("Access-Control-Allow-Credentials", "true");
+      res.setHeader("Vary", "Origin");
+    } else {
+      res.setHeader("Access-Control-Allow-Origin", "*");
+    }
+    res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+    res.setHeader("Access-Control-Allow-Headers", "Content-Type");
+    if (req.method === "OPTIONS") {
+      return res.sendStatus(204);
+    }
+    next();
+  });
 
   // Health endpoint
   app.get("/api/health", (_req, res) => {
@@ -416,6 +437,466 @@ async function startServer() {
     }
   });
 
+  // Fast Rolling Pre-Buffer Endpoint: Transcribe + Translate + Parallel TTS for a 15-20s video slice
+  app.post("/api/process-rolling-chunk", async (req, res) => {
+    if (!getApiKey()) {
+      return res.status(503).json({
+        error: "Chưa cấu hình GEMINI_API_KEY trong Settings > Secrets.",
+      });
+    }
+
+    const {
+      audioBase64,
+      mimeType = "audio/wav",
+      chunkStartMs = 0,
+      chunkDurationMs = 20000,
+      sourceLanguage = "auto",
+      targetLanguage = "vi",
+      voiceName = "Kore",
+      dubbingStyle = "Tự nhiên, mạch lạc, phù hợp lồng tiếng video",
+      glossary = "",
+    } = req.body as {
+      audioBase64?: string;
+      mimeType?: string;
+      chunkStartMs?: number;
+      chunkDurationMs?: number;
+      sourceLanguage?: string;
+      targetLanguage?: string;
+      voiceName?: string;
+      dubbingStyle?: string;
+      glossary?: string;
+    };
+
+    if (!audioBase64) {
+      return res.status(400).json({ error: "Thiếu dữ liệu âm thanh cho phân đoạn cuốn chiếu." });
+    }
+
+    try {
+      const safeStartMs = Math.max(0, Math.round(Number(chunkStartMs) || 0));
+      const safeDurationMs = Math.max(3000, Math.min(Number(chunkDurationMs) || 20000, 45000));
+
+      // 1. Transcribe the compact 15-20s WAV slice
+      const transcribeResp = await withRetry(() =>
+        ai.models.generateContent({
+          model: "gemini-3.5-transcribe",
+          contents: {
+            parts: [
+              {
+                inlineData: {
+                  mimeType,
+                  data: audioBase64,
+                },
+              },
+              {
+                text:
+                  sourceLanguage && sourceLanguage !== "auto"
+                    ? `Transcribe all spoken dialogue in this ${Math.round(safeDurationMs / 1000)}s audio clip accurately in ${sourceLanguage}. If there is only music or silence with no speech, return an empty string.`
+                    : `Transcribe all spoken dialogue in this ${Math.round(safeDurationMs / 1000)}s audio clip accurately. If there is only music or silence with no speech, return an empty string.`,
+              },
+            ],
+          },
+        })
+      );
+
+      const rawTranscript = (transcribeResp.text ?? "").trim();
+      if (!rawTranscript || rawTranscript.length < 2) {
+        return res.json({ rawTranscript: "", cues: [] });
+      }
+
+      // 2. Align & naturally translate into target language with Gemini 4 Hydrogen (LOW thinking for speed)
+      const alignmentPrompt = [
+        `You are a professional dubbing translator for movies and YouTube videos.`,
+        `This clip duration is ${safeDurationMs} ms (local offsets from 0 to ${safeDurationMs} ms).`,
+        `Target language code: ${targetLanguage}.`,
+        `Dubbing voice style: ${dubbingStyle}.`,
+        glossary ? `Preserve glossary terms accurately: ${glossary}.` : "",
+        `Split the transcript into 1 to 5 concise, natural spoken dubbing cues across 0..${safeDurationMs} ms (non-overlapping, startMs < endMs <= ${safeDurationMs}).`,
+        `Translate naturally into "${targetLanguage}" so the spoken length fits comfortably inside each cue window.`,
+        `Transcript:\n${rawTranscript}`,
+      ]
+        .filter(Boolean)
+        .join("\n");
+
+      const structuredResp = await withRetry(() =>
+        ai.models.generateContent({
+          model: "gemini-4-hydrogen",
+          contents: alignmentPrompt,
+          config: {
+            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+            responseMimeType: "application/json",
+            responseSchema: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  startMs: { type: Type.INTEGER },
+                  endMs: { type: Type.INTEGER },
+                  speaker: { type: Type.STRING },
+                  sourceText: { type: Type.STRING },
+                  translatedText: { type: Type.STRING },
+                },
+                required: ["startMs", "endMs", "sourceText", "translatedText"],
+              },
+            },
+          },
+        })
+      );
+
+      const parsed = JSON.parse((structuredResp.text ?? "[]").trim()) as Array<{
+        startMs: number;
+        endMs: number;
+        speaker?: string;
+        sourceText: string;
+        translatedText: string;
+      }>;
+
+      const baseCues = parsed
+        .filter((item) => item.translatedText?.trim() || item.sourceText?.trim())
+        .map((item, idx) => {
+          const localStart = Math.max(0, Math.min(safeDurationMs - 400, Math.round(item.startMs)));
+          const localEnd = Math.max(
+            localStart + 600,
+            Math.min(safeDurationMs, Math.round(item.endMs))
+          );
+          return {
+            id: `cue-roll-${safeStartMs}-${idx}-${Date.now()}`,
+            startMs: safeStartMs + localStart,
+            endMs: safeStartMs + localEnd,
+            speaker: item.speaker || "Người nói 1",
+            sourceText: (item.sourceText || "").trim(),
+            translatedText: (item.translatedText || item.sourceText || "").trim(),
+            dubAudioBase64: undefined as string | undefined,
+          };
+        });
+
+      // 3. Synthesize natural TTS with controlled 2-way concurrency for speed + rate-limit safety
+      const resolvedVoice = voiceName === "mirror" ? "Kore" : voiceName;
+      const concurrency = 2;
+      let cursor = 0;
+
+      const worker = async () => {
+        while (cursor < baseCues.length) {
+          const idx = cursor;
+          cursor += 1;
+          const cue = baseCues[idx];
+          const textToSpeak = cue.translatedText.trim();
+          if (!textToSpeak) continue;
+
+          const ttsResp = await withRetry(() =>
+            ttsAi.models.generateContent({
+              model: "gemini-3.8-flash-lite-tts",
+              contents: [
+                {
+                  role: "user",
+                  parts: [
+                    {
+                      text: textToSpeak,
+                      ...(dubbingStyle
+                        ? {
+                            speechMetadata: {
+                              style: dubbingStyle,
+                            },
+                          }
+                        : {}),
+                    },
+                  ],
+                },
+              ],
+              config: {
+                responseModalities: ["AUDIO"],
+                speechConfig: {
+                  voiceConfig: {
+                    prebuiltVoiceConfig: {
+                      voiceName: resolvedVoice,
+                    },
+                  },
+                },
+              },
+            })
+          );
+
+          const wavBase64 = ttsResp.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
+          if (wavBase64) {
+            baseCues[idx].dubAudioBase64 = wavBase64;
+          }
+        }
+      };
+
+      await Promise.all(
+        Array.from({ length: Math.min(concurrency, baseCues.length) }, () => worker())
+      );
+
+      res.json({ rawTranscript, cues: baseCues });
+    } catch (err) {
+      const { status, message } = formatApiError(err);
+      res.status(status).json({ error: message });
+    }
+  });
+
+  // Chrome Extension Rolling Pre-Buffer Endpoint: Translate timed captions + 2-way parallel studio TTS
+  app.post("/api/extension/dub-chunk", async (req, res) => {
+    if (!getApiKey()) {
+      return res.status(503).json({
+        error: "Chưa cấu hình GEMINI_API_KEY trong Settings > Secrets.",
+      });
+    }
+
+    const {
+      cues,
+      targetLanguage = "vi",
+      voiceName = "Kore",
+      dubbingStyle = "Tự nhiên, mạch lạc, giàu cảm xúc, phù hợp lồng tiếng video",
+      glossary = "",
+    } = req.body as {
+      cues?: Array<{ startMs: number; endMs: number; text: string }>;
+      targetLanguage?: string;
+      voiceName?: string;
+      dubbingStyle?: string;
+      glossary?: string;
+    };
+
+    if (!Array.isArray(cues) || cues.length === 0) {
+      return res.status(400).json({ error: "Danh sách câu cần lồng tiếng trống." });
+    }
+
+    try {
+      const safeCues = cues
+        .slice(0, 24)
+        .map((c, idx) => ({
+          idx,
+          startMs: Math.max(0, Math.round(Number(c.startMs) || 0)),
+          endMs: Math.max(
+            Math.round(Number(c.startMs) || 0) + 600,
+            Math.round(Number(c.endMs) || 0)
+          ),
+          durationSec: Number(
+            (
+              Math.max(600, (Number(c.endMs) || 0) - (Number(c.startMs) || 0)) / 1000
+            ).toFixed(2)
+          ),
+          text: String(c.text || "").trim(),
+        }))
+        .filter((c) => c.text.length > 0);
+
+      if (safeCues.length === 0) {
+        return res.json({ cues: [] });
+      }
+
+      // 1. Natural dubbing translation with Gemini 4 Hydrogen (LOW thinking for snappy 3-5s turnaround)
+      const translatePrompt = [
+        `You are a professional dubbing translator for YouTube, movies, and online courses.`,
+        `Translate each cue naturally into target language code "${targetLanguage}" so the spoken dubbing fits comfortably inside its durationSec.`,
+        `Voice tone & style: ${dubbingStyle}.`,
+        glossary ? `Keep these glossary terms accurate/consistent: ${glossary}.` : "",
+        `Input JSON:\n${JSON.stringify(
+          safeCues.map((c) => ({ idx: c.idx, durationSec: c.durationSec, text: c.text }))
+        )}`,
+      ]
+        .filter(Boolean)
+        .join("\n");
+
+      const trResp = await withRetry(() =>
+        ai.models.generateContent({
+          model: "gemini-4-hydrogen",
+          contents: translatePrompt,
+          config: {
+            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+            responseMimeType: "application/json",
+            responseSchema: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  idx: { type: Type.INTEGER },
+                  translatedText: { type: Type.STRING },
+                },
+                required: ["idx", "translatedText"],
+              },
+            },
+          },
+        })
+      );
+
+      const translatedArr = JSON.parse((trResp.text ?? "[]").trim()) as Array<{
+        idx: number;
+        translatedText: string;
+      }>;
+      const trMap = new Map(
+        translatedArr.map((item) => [item.idx, String(item.translatedText || "").trim()])
+      );
+
+      const results = safeCues.map((c) => ({
+        startMs: c.startMs,
+        endMs: c.endMs,
+        sourceText: c.text,
+        translatedText: trMap.get(c.idx) || c.text,
+        dubAudioBase64: undefined as string | undefined,
+      }));
+
+      // 2. Synthesize natural studio voice with 2-way concurrency via gemini-3.8-flash-lite-tts
+      const resolvedVoice = voiceName === "mirror" ? "Kore" : voiceName;
+      const concurrency = 2;
+      let cursor = 0;
+
+      const worker = async () => {
+        while (cursor < results.length) {
+          const idx = cursor;
+          cursor += 1;
+          const textToSpeak = results[idx].translatedText.trim();
+          if (!textToSpeak) continue;
+
+          const ttsResp = await withRetry(() =>
+            ttsAi.models.generateContent({
+              model: "gemini-3.8-flash-lite-tts",
+              contents: [
+                {
+                  role: "user",
+                  parts: [
+                    {
+                      text: textToSpeak,
+                      ...(dubbingStyle
+                        ? {
+                            speechMetadata: {
+                              style: dubbingStyle,
+                            },
+                          }
+                        : {}),
+                    },
+                  ],
+                },
+              ],
+              config: {
+                responseModalities: ["AUDIO"],
+                speechConfig: {
+                  voiceConfig: {
+                    prebuiltVoiceConfig: {
+                      voiceName: resolvedVoice,
+                    },
+                  },
+                },
+              },
+            })
+          );
+
+          const wavBase64 = ttsResp.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
+          if (wavBase64) {
+            results[idx].dubAudioBase64 = wavBase64;
+          }
+        }
+      };
+
+      await Promise.all(
+        Array.from({ length: Math.min(concurrency, results.length) }, () => worker())
+      );
+
+      res.json({ cues: results });
+    } catch (err) {
+      const { status, message } = formatApiError(err);
+      res.status(status).json({ error: message });
+    }
+  });
+
+  // One-click pre-configured Chrome Extension ZIP download
+  app.get("/api/extension/download", (req, res) => {
+    try {
+      const extDir = path.resolve(__dirname, "extension");
+      const proto = String(req.headers["x-forwarded-proto"] || req.protocol || "https")
+        .split(",")[0]
+        .trim();
+      const host = String(req.headers["x-forwarded-host"] || req.get("host") || `localhost:${PORT}`)
+        .split(",")[0]
+        .trim();
+      const defaultOrigin = `${proto}://${host}`;
+
+      const rawServerUrl = typeof req.query.serverUrl === "string" ? req.query.serverUrl.trim() : "";
+      const serverUrl = (rawServerUrl || defaultOrigin).replace(/\/+$/, "");
+      const targetLanguage =
+        typeof req.query.targetLanguage === "string" && req.query.targetLanguage.trim()
+          ? req.query.targetLanguage.trim()
+          : "vi";
+      const voiceName =
+        typeof req.query.voiceName === "string" && req.query.voiceName.trim()
+          ? req.query.voiceName.trim()
+          : "Kore";
+      const chunkDurationSec = Math.max(
+        15,
+        Math.min(20, Number(req.query.chunkDurationSec) || 18)
+      );
+      const subtitleMode =
+        req.query.subtitleMode === "off" ||
+        req.query.subtitleMode === "bilingual" ||
+        req.query.subtitleMode === "translated"
+          ? req.query.subtitleMode
+          : "translated";
+      const originalVolumeRatio = Math.max(
+        0,
+        Math.min(0.6, Number(req.query.originalVolumeRatio ?? 0.2))
+      );
+
+      const customConfig = {
+        serverUrl,
+        targetLanguage,
+        voiceName,
+        dubbingStyle: "Tự nhiên, mạch lạc, giàu cảm xúc, phù hợp lồng tiếng video",
+        chunkDurationSec,
+        originalVolumeRatio,
+        dubVolume: 1.0,
+        subtitleMode,
+        glossary: "macOS, Lumina, AI",
+      };
+
+      const filesToInclude = [
+        "manifest.json",
+        "background.js",
+        "content.js",
+        "youtube-bridge.js",
+        "offscreen.html",
+        "offscreen.js",
+        "popup.html",
+        "popup.js",
+      ];
+
+      const entries: Array<{ name: string; data: Buffer | string }> = [];
+      for (const fileName of filesToInclude) {
+        const filePath = path.join(extDir, fileName);
+        if (fs.existsSync(filePath)) {
+          entries.push({
+            name: `lumina-dub-extension/${fileName}`,
+            data: fs.readFileSync(filePath),
+          });
+        }
+      }
+
+      entries.push({
+        name: "lumina-dub-extension/config.json",
+        data: JSON.stringify(customConfig, null, 2),
+      });
+
+      for (const size of [16, 48, 128]) {
+        const iconPath = path.join(extDir, "icons", `icon${size}.png`);
+        const iconBuf = fs.existsSync(iconPath)
+          ? fs.readFileSync(iconPath)
+          : generateLuminaIconPng(size);
+        entries.push({
+          name: `lumina-dub-extension/icons/icon${size}.png`,
+          data: iconBuf,
+        });
+      }
+
+      const zipBuf = buildZipArchive(entries);
+      res.setHeader("Content-Type", "application/zip");
+      res.setHeader(
+        "Content-Disposition",
+        'attachment; filename="lumina-dub-extension.zip"'
+      );
+      res.setHeader("Content-Length", String(zipBuf.length));
+      res.send(zipBuf);
+    } catch (err) {
+      const { status, message } = formatApiError(err);
+      res.status(status).json({ error: message });
+    }
+  });
+
   // Mount Vite dev middleware or static dist assets
   if (!isProduction) {
     const { createServer: createViteServer } = await import("vite");
@@ -527,12 +1008,8 @@ async function startServer() {
           }
           for (const part of content.modelTurn?.parts ?? []) {
             if (part.inlineData?.data) {
-              clientWs.send(
-                JSON.stringify({
-                  type: "audio",
-                  audio: part.inlineData.data,
-                })
-              );
+              // Send raw 24kHz 16-bit PCM binary frame directly to browser (zero JSON/base64 overhead)
+              clientWs.send(Buffer.from(part.inlineData.data, "base64"));
             }
           }
           if (content.interrupted) {
@@ -564,16 +1041,30 @@ async function startServer() {
       }
     });
 
-    clientWs.on("message", (raw) => {
+    clientWs.on("message", (raw, isBinary) => {
       try {
-        const payload = JSON.parse(raw.toString()) as { audio?: string };
-        if (payload.audio) {
+        let base64Audio: string | undefined;
+        if (isBinary) {
+          const buf = Buffer.isBuffer(raw)
+            ? raw
+            : Array.isArray(raw)
+            ? Buffer.concat(raw)
+            : Buffer.from(raw as ArrayBuffer);
+          if (buf.byteLength > 0) {
+            base64Audio = buf.toString("base64");
+          }
+        } else {
+          const payload = JSON.parse(raw.toString()) as { audio?: string };
+          base64Audio = payload.audio;
+        }
+
+        if (base64Audio) {
           sessionPromise
             .then((session) => {
               if (!closed) {
                 session.sendRealtimeInput({
                   audio: {
-                    data: payload.audio!,
+                    data: base64Audio!,
                     mimeType: "audio/pcm;rate=16000",
                   },
                 });

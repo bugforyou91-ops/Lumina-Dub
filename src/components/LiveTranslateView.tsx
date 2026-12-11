@@ -2,6 +2,7 @@ import { useMemo } from "react";
 import {
   Copy,
   ExternalLink,
+  FastForward,
   FileText,
   FolderPlus,
   Mic,
@@ -31,6 +32,8 @@ interface LiveTranslateViewProps {
   inputLevel: number;
   outputLevel: number;
   elapsedMs: number;
+  queueLagSec: number;
+  reconnecting: boolean;
   audioSource: LiveAudioSource;
   onAudioSourceChange: (src: LiveAudioSource) => void;
   targetLanguage: string;
@@ -39,6 +42,8 @@ interface LiveTranslateViewProps {
   onVoiceNameChange: (voice: string) => void;
   echoTargetLanguage: boolean;
   onEchoTargetLanguageChange: (val: boolean) => void;
+  adaptiveCatchUp: boolean;
+  onAdaptiveCatchUpChange: (val: boolean) => void;
   glossary: string;
   onGlossaryChange: (val: string) => void;
   outputVolume: number;
@@ -46,6 +51,7 @@ interface LiveTranslateViewProps {
   voices: VoiceOption[];
   hasStudioVideo: boolean;
   onToggleLive: () => void;
+  onCatchUpNow: () => void;
   onClearTurns: () => void;
   onSaveSessionToStudio: (cues: SubtitleCue[], durationMs: number) => void;
   onTestSpeaker: () => void;
@@ -61,19 +67,19 @@ const SOURCE_OPTIONS: Array<{
   {
     id: "mic",
     label: "Micro trực tiếp",
-    desc: "Thu giọng nói 16kHz trực tiếp từ micro macOS",
+    desc: "Thu giọng nói 16 kHz trực tiếp từ micro macOS",
     icon: Mic,
   },
   {
     id: "system",
     label: "Âm thanh đa nền tảng",
-    desc: "Dịch trực tiếp YouTube, Zoom, Meet, Netflix qua chia sẻ âm thanh tab/cửa sổ",
+    desc: "Dịch trực tiếp YouTube, Zoom, Meet, Netflix (chỉ lấy tiếng, không phát lặp màn hình)",
     icon: MonitorSpeaker,
   },
   {
     id: "studio",
     label: "Video trong Studio",
-    desc: "Dịch & lồng tiếng tức thời luồng phát từ video đã tải lên",
+    desc: "Dịch trực tiếp luồng phát từ video cục bộ đã tải lên trong Studio",
     icon: Video,
   },
 ];
@@ -106,6 +112,8 @@ export function LiveTranslateView({
   inputLevel,
   outputLevel,
   elapsedMs,
+  queueLagSec,
+  reconnecting,
   audioSource,
   onAudioSourceChange,
   targetLanguage,
@@ -114,6 +122,8 @@ export function LiveTranslateView({
   onVoiceNameChange,
   echoTargetLanguage,
   onEchoTargetLanguageChange,
+  adaptiveCatchUp,
+  onAdaptiveCatchUpChange,
   glossary,
   onGlossaryChange,
   outputVolume,
@@ -121,6 +131,7 @@ export function LiveTranslateView({
   voices,
   hasStudioVideo,
   onToggleLive,
+  onCatchUpNow,
   onClearTurns,
   onSaveSessionToStudio,
   onTestSpeaker,
@@ -207,15 +218,30 @@ export function LiveTranslateView({
               </h1>
             </div>
             <p className="mt-1 text-sm text-neutral-500 dark:text-neutral-400">
-              Truyền luồng âm thanh 16 kHz sang giọng đọc lồng tiếng 24 kHz độ trễ cực thấp qua Gemini Live Translate · Hỗ trợ 70+ ngôn ngữ
+              Luồng PCM nhị phân 64ms → giọng lồng tiếng 24 kHz siêu thấp trễ · Tự động bắt kịp nhịp thoại
             </p>
           </div>
 
           <div className="flex flex-wrap items-center gap-3">
+            {reconnecting && (
+              <span className="text-xs font-medium text-amber-600 dark:text-amber-400">
+                Đang nối lại luồng...
+              </span>
+            )}
             {isLive && (
               <span className="font-mono text-sm font-medium text-neutral-700 tabular-nums dark:text-neutral-200">
                 {formatShortTime(elapsedMs)}
               </span>
+            )}
+            {isLive && queueLagSec >= 1.5 && (
+              <button
+                type="button"
+                onClick={onCatchUpNow}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-neutral-200 px-3 py-2 text-xs font-medium text-neutral-700 transition-colors hover:bg-neutral-100 dark:border-neutral-700 dark:text-neutral-200 dark:hover:bg-neutral-800 whitespace-nowrap"
+              >
+                <FastForward className="h-3.5 w-3.5 text-[#0071E3]" />
+                Bắt kịp ngay ({queueLagSec.toFixed(1)}s)
+              </button>
             )}
             <button
               type="button"
@@ -276,7 +302,7 @@ export function LiveTranslateView({
                   </div>
                   <div className="mt-0.5 text-xs leading-relaxed text-neutral-500 dark:text-neutral-400">
                     {opt.id === "studio" && !hasStudioVideo
-                      ? "Tải file video vào Studio Video trước để chọn nguồn này"
+                      ? "Tải video trong Studio (⌘1) để xem lồng tiếng cuốn chiếu 1 trình phát"
                       : opt.desc}
                   </div>
                 </div>
@@ -376,16 +402,27 @@ export function LiveTranslateView({
               onChange={(e) => onOutputVolumeChange(Number(e.target.value))}
               className="mt-1.5 w-full accent-[#0071E3]"
             />
-            <label className="mt-2 flex items-center gap-2 text-xs text-neutral-500 dark:text-neutral-400">
-              <input
-                type="checkbox"
-                checked={!echoTargetLanguage}
-                disabled={isLive || isConnecting}
-                onChange={(e) => onEchoTargetLanguageChange(!e.target.checked)}
-                className="h-3.5 w-3.5 rounded accent-[#0071E3]"
-              />
-              Không lặp lại khi người nói đã dùng {getLanguageLabel(targetLanguage)}
-            </label>
+            <div className="mt-2 space-y-1.5">
+              <label className="flex items-center gap-2 text-xs text-neutral-500 dark:text-neutral-400">
+                <input
+                  type="checkbox"
+                  checked={adaptiveCatchUp}
+                  onChange={(e) => onAdaptiveCatchUpChange(e.target.checked)}
+                  className="h-3.5 w-3.5 rounded accent-[#0071E3]"
+                />
+                Tự động bắt kịp khi phim nói nhanh (chống trễ dồn)
+              </label>
+              <label className="flex items-center gap-2 text-xs text-neutral-500 dark:text-neutral-400">
+                <input
+                  type="checkbox"
+                  checked={!echoTargetLanguage}
+                  disabled={isLive || isConnecting}
+                  onChange={(e) => onEchoTargetLanguageChange(!e.target.checked)}
+                  className="h-3.5 w-3.5 rounded accent-[#0071E3]"
+                />
+                Không lặp lại khi đã nói {getLanguageLabel(targetLanguage)}
+              </label>
+            </div>
           </div>
         </div>
 
@@ -394,7 +431,7 @@ export function LiveTranslateView({
             <div className="flex items-start gap-2.5">
               <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
               <p className="leading-relaxed">
-                Khung xem trước bị giới hạn quyền thu âm thanh tab/màn hình (<code className="font-mono text-[11px]">display-capture</code>). Để lồng tiếng YouTube, Zoom hoặc Netflix trực tiếp, hãy mở Lumina Dub ở tab Chrome/Edge riêng.
+                Khung xem trước bị giới hạn quyền thu âm thanh tab (<code className="font-mono text-[11px]">display-capture</code>). Để lồng tiếng YouTube, Zoom hoặc Netflix trực tiếp, hãy mở Lumina Dub ở tab Chrome/Edge riêng.
               </p>
             </div>
             <div className="flex shrink-0 flex-wrap items-center gap-2">
@@ -466,7 +503,7 @@ export function LiveTranslateView({
             <div>
               <div className="flex items-center justify-between text-xs text-neutral-500 dark:text-neutral-400">
                 <span className="font-medium text-neutral-700 dark:text-neutral-200">
-                  Tín hiệu đầu vào (16 kHz PCM)
+                  Tín hiệu đầu vào (16 kHz · 64ms)
                 </span>
                 <span className="font-mono tabular-nums">{Math.round(inputLevel * 100)}%</span>
               </div>
@@ -484,7 +521,7 @@ export function LiveTranslateView({
             <div>
               <div className="flex items-center justify-between text-xs text-neutral-500 dark:text-neutral-400">
                 <span className="font-medium text-neutral-700 dark:text-neutral-200">
-                  Giọng lồng tiếng AI (24 kHz PCM)
+                  Giọng lồng tiếng AI (24 kHz Binary)
                 </span>
                 <span className="font-mono tabular-nums">{Math.round(outputLevel * 100)}%</span>
               </div>
@@ -502,10 +539,10 @@ export function LiveTranslateView({
 
           <div className="mt-6 space-y-2 border-t border-neutral-200 pt-4 text-xs leading-relaxed text-neutral-500 dark:border-neutral-800 dark:text-neutral-400">
             <p className="font-medium text-neutral-700 dark:text-neutral-200">
-              Mẹo để nghe âm thanh ngay lập tức
+              Mẹo xem YouTube / Phim gọn sạch (chỉ 1 trình phát)
             </p>
             <p>
-              Hãy nói hoặc phát video bằng ngôn ngữ <strong className="font-medium text-neutral-700 dark:text-neutral-200">khác</strong> ngôn ngữ đích đang chọn (ví dụ: chọn đích <strong className="font-medium text-neutral-700 dark:text-neutral-200">Tiếng Anh</strong> nếu bạn thử nói Tiếng Việt vào micro; hoặc chọn đích <strong className="font-medium text-neutral-700 dark:text-neutral-200">Tiếng Việt</strong> khi phát video YouTube Tiếng Anh qua mục <strong className="font-medium text-neutral-700 dark:text-neutral-200">Âm thanh đa nền tảng</strong>).
+              Sau khi chia sẻ tab YouTube (tích <strong className="font-medium text-neutral-700 dark:text-neutral-200">Chia sẻ âm thanh thẻ</strong>), hãy chuột phải vào tab YouTube chọn <strong className="font-medium text-neutral-700 dark:text-neutral-200">Tắt tiếng trang web</strong> rồi xem trực tiếp trên tab YouTube đó — chỉ còn đúng giọng lồng tiếng AI rõ nét, không bao giờ bị phát đúp 2 màn hình.
             </p>
           </div>
         </section>
@@ -561,7 +598,7 @@ export function LiveTranslateView({
                     : "Sẵn sàng dịch và lồng tiếng thời gian thực"}
                 </p>
                 <p className="mt-1.5 max-w-md text-xs leading-relaxed text-neutral-500 dark:text-neutral-400">
-                  Nhấn Bắt đầu dịch trực tiếp (⌘L). Giọng đọc AI sẽ phát ra ngay tức thì ở tần số 24 kHz và toàn bộ phụ đề song ngữ sẽ hiển thị tại đây để bạn lưu thành tệp SRT.
+                  Nhấn Bắt đầu dịch trực tiếp (⌘L). Tín hiệu âm thanh nhị phân 64ms sẽ được dịch và phát giọng lồng tiếng AI 24 kHz ngay tức thì, toàn bộ phụ đề song ngữ lưu tại đây để xuất tệp SRT.
                 </p>
               </div>
             ) : (
